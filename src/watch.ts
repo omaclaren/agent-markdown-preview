@@ -12,7 +12,7 @@ import { addAgyLiveMedia, createAgyMediaBudget, readAgyTurnDetails, withAgyMedia
 import { createOpenCodeStore, openCodeSessionId, openCodeSessionPath, type OpenCodeLiveEvent, type OpenCodeLiveTurn, type OpenCodeStore } from "./opencode.js";
 import {
 	buildBrowserHtmlFromPandocFragment, DEFAULT_BROWSER_PREVIEW_FONT_SIZE_PX,
-	normalizePreviewFontSizePx, prepareFilePreview, renderPreviewHtmlDocument, type PreviewStyle,
+	normalizePreviewFontSizePx, prepareFilePreview, renderPreviewHtmlDocument, renderPreviewPdfToFile, type PreviewStyle,
 } from "./render.js";
 import { styleForMode, themeFinisher } from "./theme.js";
 import type { PageTheme } from "./appearance.js";
@@ -333,6 +333,13 @@ interface ViewOptions {
 	agentThemes?: Record<AgentKind, RenderTheme>;
 }
 
+/** The watch page's Export PDF for one revision: its source, typeset with pandoc and LaTeX when asked. */
+const pdfMaker = (markdown: string, resourcePath: string, isLatex = false) => async (signal: AbortSignal) => {
+	const warnings: string[] = [];
+	const path = await renderPreviewPdfToFile(markdown, undefined, resourcePath, isLatex, message => warnings.push(message), signal);
+	return { path, warnings };
+};
+
 /** One watch page following a stream of responses. Same key = revise in place. */
 async function createResponseView(options: ViewOptions): Promise<ResponseView> {
 	const markdownFor = (response: AgentResponse) => {
@@ -350,6 +357,7 @@ async function createResponseView(options: ViewOptions): Promise<ResponseView> {
 		const store = createOpenCodeStore(response.sessionPath.slice(0, response.sessionPath.lastIndexOf("#")));
 		try { return await store.turnDetails(response, signal); } finally { store.close(); }
 	} : undefined;
+	const pdfFor = (response?: AgentResponse) => response ? pdfMaker(markdownFor(response), options.cwd) : undefined;
 	const responseTheme = (response: AgentResponse) => options.agentThemes?.[response.agent] ?? options;
 	const render = async (response: AgentResponse) => {
 		const { style, finish } = responseTheme(response);
@@ -380,6 +388,7 @@ async function createResponseView(options: ViewOptions): Promise<ResponseView> {
 		initialDocumentIsHistory: seeded.length > 0, sourceLabel: options.label, port, token, ...PAGE_TEXT,
 		initialTurnDetails: detailsFor(seeded[0]?.response),
 		initialResponseKey: seeded[0]?.response.key,
+		initialPdf: pdfFor(seeded[0]?.response),
 		...(options.live ? { live: options.live } : {}),
 		...(options.repl ? { repl: options.repl } : {}),
 		renderLocalDocument: (path, signal, revision) => {
@@ -388,7 +397,7 @@ async function createResponseView(options: ViewOptions): Promise<ResponseView> {
 		},
 	}));
 	if (seeded[0]) rememberTheme(1, seeded[0].response);
-	for (const { html, response } of seeded.slice(1)) rememberTheme(server.updateDocument(html, { appendToHistory: true, turnDetails: detailsFor(response), responseKey: response.key }), response);
+	for (const { html, response } of seeded.slice(1)) rememberTheme(server.updateDocument(html, { appendToHistory: true, turnDetails: detailsFor(response), responseKey: response.key, pdf: pdfFor(response) }), response);
 	const shown = seeded.at(-1)?.response;
 	let shownKey = shown?.key ?? null, shownMarkdown = shown?.markdown ?? "", shownModel = shown?.model, closed = false;
 	let queue = Promise.resolve();
@@ -410,7 +419,7 @@ async function createResponseView(options: ViewOptions): Promise<ResponseView> {
 					const html = await render(response);
 					if (closed) return;
 					// Not inside the optional call: `f?.(g())` skips g() when f is absent.
-					const revision = server.updateDocument(html, { appendToHistory, turnDetails: detailsFor(response), responseKey: response.key });
+					const revision = server.updateDocument(html, { appendToHistory, turnDetails: detailsFor(response), responseKey: response.key, pdf: pdfFor(response) });
 					rememberTheme(revision, response);
 					options.onRendered?.(response, revision);
 				} catch (error) {
@@ -716,6 +725,7 @@ export async function startFileWatch(options: FileWatchOptions): Promise<Running
 	const label = basename(path);
 	const { started: server, reused } = await startAtSlot(slotStore(options.stateDir), `file|${path}`, (port, token) => createBrowserWatchServer(initial.html, resourcePath, {
 		initialDocumentIsHistory: true, sourceLabel: label, preserveReadingPosition: true, htmlFile: htmlPage ? path : undefined, port, token, ...PAGE_TEXT,
+		initialPdf: htmlPage ? undefined : pdfMaker(first.markdown, resourcePath, first.isLatex),
 		renderLocalDocument: localDocumentRenderer(style, fontSizePx, finish),
 	}));
 
@@ -732,7 +742,7 @@ export async function startFileWatch(options: FileWatchOptions): Promise<Running
 					if (next.contentHash === lastHash) { lastError = undefined; continue; }
 					const html = htmlPage ? next.content : finish((await renderPreviewHtmlDocument(next.markdown, style, resourcePath, next.isLatex, fontSizePx)).html);
 					if (closed) return;
-					const revision = server.updateDocument(html, { appendToHistory: true });
+					const revision = server.updateDocument(html, { appendToHistory: true, pdf: htmlPage ? undefined : pdfMaker(next.markdown, resourcePath, next.isLatex) });
 					lastHash = next.contentHash;
 					lastError = undefined;
 					options.onRendered?.(revision);
