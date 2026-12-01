@@ -25,8 +25,11 @@ const PI_MODULES = new Set(["@earendil-works/pi-coding-agent", "@earendil-works/
 // Declarations this package supplies itself, with what they reference and import.
 // PDF export works in a cache folder (LaTeX runs, Mermaid figures, finished PDFs):
 // agent-markdown-preview keeps it with its own state rather than in Pi's folder.
+// `upstream` pins the SHA-256 of Pi's declaration that each one replaces: when Pi
+// changes it, regeneration stops so the substitute can be reviewed (then update the pin).
 const SUBSTITUTES = new Map([
 	["getPreviewCacheDir", {
+		upstream: "3a46886e6a7daaf5a1dc3a169a9931b276dcb0f18a2288054d2591cf25bc0577",
 		text: `\n\n/** agent-markdown-preview keeps its cache with its own state, not in Pi's folder. */\nfunction getPreviewCacheDir(): string {\n\treturn join(defaultStateDir(), "cache");\n}`,
 		refs: ["join"],
 		imports: ['import { defaultStateDir } from "./slots.js";'],
@@ -66,6 +69,8 @@ for (const declaration of declarations) for (const name of declaration.names) by
 for (const [name, substitute] of SUBSTITUTES) {
 	const declaration = byName.get(name);
 	if (!declaration || declaration.names.length !== 1) throw new Error(`Substituted declaration ${name} not found alone in ${sourceFile}`);
+	const upstream = require("node:crypto").createHash("sha256").update(text.slice(declaration.statement.getStart(), declaration.statement.getEnd())).digest("hex");
+	if (upstream !== substitute.upstream) throw new Error(`pi-markdown-preview's ${name} has changed (now ${upstream}). Review its substitute in SUBSTITUTES, then update the pin.`);
 	Object.assign(declaration, { refs: new Set(substitute.refs), substitute });
 }
 
