@@ -41,9 +41,15 @@ test("PDF: Markdown is typeset without reading local files, a LaTeX project with
 	const { renderPreviewPdfToFile } = await import("../dist/render.js");
 	const project = join(root, "project");
 	await mkdir(join(project, "sub"), { recursive: true });
-	await writeFile(join(project, "secret.txt"), "\\undefinedSentinelCommand\n");
+	// Readable text: if TeX could open these, the document would typeset.
+	await writeFile(join(project, "secret.txt"), "SENTINEL\n");
 	await writeFile(join(project, "sub", "inner.txt"), "SENTINEL\n");
-	await writeFile(join(root, "outside.txt"), "\\undefinedSentinelCommand\n");
+	await writeFile(join(root, "outside.txt"), "SENTINEL\n");
+	// Text that stops TeX if it's ever read: for files named as images, which must never reach it.
+	await writeFile(join(project, "image-secret.txt"), "\\undefinedSentinelCommand\n");
+	await writeFile(join(root, "image-outside.txt"), "\\undefinedSentinelCommand\n");
+	await writeFile(join(project, "report.html"), "<!doctype html><html><body><svg width=\"1\" height=\"1\"></svg>\\undefinedSentinelCommand</body></html>\n");
+	await writeFile(join(project, "logo.svg"), "<?xml version=\"1.0\"?>\n<!-- a logo -->\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"red\"/></svg>\n");
 	await writeFile(join(project, "plot.png"), png);
 	const out = name => join(root, `${name}.pdf`);
 	const isPdf = async path => (await readFile(path)).subarray(0, 5).toString("latin1") === "%PDF-";
@@ -76,10 +82,17 @@ test("PDF: Markdown is typeset without reading local files, a LaTeX project with
 	// A text file named as an image never reaches TeX, even with \includegraphics redefined to read it.
 	const readsImages = "\\providecommand{\\includegraphics}{}\\renewcommand{\\includegraphics}[2][]{\\input{#2}}\n\n";
 	for (const [name, markdown] of [
-		["image, relative", `${readsImages}![Secret](secret.txt)\n`],
-		["image, absolute", `${readsImages}![Secret](<${join(root, "outside.txt")}>)\n`],
-		["image, generated LaTeX", `${readsImages}![Secret](secret.txt)\n\n\`\`\`diff\n-a\n+b\n\`\`\`\n`],
+		["image, relative", `${readsImages}![Secret](image-secret.txt)\n`],
+		["image, absolute", `${readsImages}![Secret](<${join(root, "image-outside.txt")}>)\n`],
+		["image, an HTML page with an svg in it", `${readsImages}![Report](report.html)\n`],
+		["image, generated LaTeX", `${readsImages}![Secret](image-secret.txt) ![Report](report.html)\n\n\`\`\`diff\n-a\n+b\n\`\`\`\n`],
 	]) assert.ok(await isPdf(await renderPreviewPdfToFile(markdown, out(name), project)), `${name}: typeset without the file`);
+	// A real SVG still comes through (Pandoc converts it, where its converter is installed).
+	if (spawnSync("sh", ["-c", "command -v rsvg-convert"]).status === 0) {
+		const svg = await renderPreviewPdfToFile("![Logo](logo.svg)\n", out("svg"), project);
+		const held = await figures(svg);
+		assert.ok(held.images + held.pages >= 1, `the SVG is in the PDF (${JSON.stringify(held)})`);
+	}
 
 	// Raw TeX and maths that name local files: relative to the project, below it, absolute, or
 	// found through a search path set for the user's own documents.
