@@ -41,30 +41,56 @@ test("PDF: Markdown is typeset without reading local files, a LaTeX project with
 	const { renderPreviewPdfToFile } = await import("../dist/render.js");
 	const project = join(root, "project");
 	await mkdir(join(project, "sub"), { recursive: true });
-	await writeFile(join(project, "secret.txt"), "SENTINEL\n");
+	await writeFile(join(project, "secret.txt"), "\\undefinedSentinelCommand\n");
 	await writeFile(join(project, "sub", "inner.txt"), "SENTINEL\n");
-	await writeFile(join(root, "outside.txt"), "SENTINEL\n");
+	await writeFile(join(root, "outside.txt"), "\\undefinedSentinelCommand\n");
 	await writeFile(join(project, "plot.png"), png);
 	const out = name => join(root, `${name}.pdf`);
 	const isPdf = async path => (await readFile(path)).subarray(0, 5).toString("latin1") === "%PDF-";
+	// Figures as the PDF holds them: images, and pages of included PDFs.
+	const figures = async path => {
+		const text = (await readFile(path)).toString("latin1");
+		return { images: text.match(/\/Subtype\s*\/Image\b/g)?.length ?? 0, pages: text.match(/\/Subtype\s*\/Form\b/g)?.length ?? 0 };
+	};
 
 	// Run from the project, as Pi does: pandoc lets TeX find files in its working folder.
 	const cwd = process.cwd();
 	process.chdir(project);
 	t.after(() => process.chdir(cwd));
 
-	// Ordinary Markdown: maths, a figure from the project and one by absolute path, and a diff.
-	const ordinary = `# Notes\n\nEuler: $e^{i\\pi} + 1 = 0$\n\n$$\\int_0^1 x\\,dx = \\tfrac12$$\n\n![Plot](plot.png)\n\n![Again](<${join(project, "plot.png")}>)\n`;
-	assert.ok(await isPdf(await renderPreviewPdfToFile(ordinary, out("ordinary"), project)));
-	assert.ok(await isPdf(await renderPreviewPdfToFile(`${ordinary}\n\`\`\`diff\n-a\n+b\n\`\`\`\n`, out("ordinary-diff"), project)));
+	// Ordinary Markdown: maths, a figure from the project, one by absolute path and a PDF
+	// figure, on both routes (a diff block makes Pandoc's LaTeX, compiled here).
+	await renderPreviewPdfToFile("A page to show as a figure.", join(project, "figure.pdf"), project);
+	const ordinary = `# Notes\n\nEuler: $e^{i\\pi} + 1 = 0$\n\n$$\\int_0^1 x\\,dx = \\tfrac12$$\n\n![Plot](plot.png)\n\n![Again](<${join(project, "plot.png")}>)\n\n![A page](figure.pdf){width=30%}\n`;
+	for (const [name, markdown] of [["ordinary", ordinary], ["ordinary, generated LaTeX", `${ordinary}\n\`\`\`diff\n-a\n+b\n\`\`\`\n`]]) {
+		const path = await renderPreviewPdfToFile(markdown, out(name), project);
+		assert.ok(await isPdf(path), name);
+		const held = await figures(path);
+		assert.ok(held.images >= 1 && held.pages >= 1, `${name}: the figures are in the PDF (${JSON.stringify(held)})`);
+	}
+	// Paths are the caller's: relative ones resolve from its folder, which is also where images are found.
+	assert.equal(await renderPreviewPdfToFile("![Plot](plot.png)", "relative.pdf"), join(process.cwd(), "relative.pdf"));
+	assert.ok(await isPdf(join(process.cwd(), "relative.pdf")));
+	assert.equal((await figures(join(process.cwd(), "relative.pdf"))).images >= 1, true, "the image is found from the caller's folder");
+
+	// A text file named as an image never reaches TeX, even with \includegraphics redefined to read it.
+	const readsImages = "\\providecommand{\\includegraphics}{}\\renewcommand{\\includegraphics}[2][]{\\input{#2}}\n\n";
+	for (const [name, markdown] of [
+		["image, relative", `${readsImages}![Secret](secret.txt)\n`],
+		["image, absolute", `${readsImages}![Secret](<${join(root, "outside.txt")}>)\n`],
+		["image, generated LaTeX", `${readsImages}![Secret](secret.txt)\n\n\`\`\`diff\n-a\n+b\n\`\`\`\n`],
+	]) assert.ok(await isPdf(await renderPreviewPdfToFile(markdown, out(name), project)), `${name}: typeset without the file`);
 
 	// Raw TeX and maths that name local files: relative to the project, below it, absolute, or
 	// found through a search path set for the user's own documents.
 	await mkdir(join(root, "macros"));
 	await writeFile(join(root, "macros", "searched.txt"), "SENTINEL\n");
-	const texInputs = process.env.TEXINPUTS;
+	const saved = Object.fromEntries(["TEXINPUTS", "TEXINPUTS_xelatex", "TEXMFOUTPUT"].map(name => [name, process.env[name]]));
+	const restore = () => { for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value; };
+	t.after(restore);
 	process.env.TEXINPUTS = `${join(root, "macros")}:`;
-	t.after(() => { if (texInputs === undefined) delete process.env.TEXINPUTS; else process.env.TEXINPUTS = texInputs; });
+	process.env.TEXINPUTS_xelatex = `${join(root, "macros")}:`;
+	process.env.TEXMFOUTPUT = root;
 	for (const [name, markdown] of [
 		["searched", "A \\input{searched.txt} B"],
 		["relative", "A \\input{secret.txt} B"],
@@ -73,18 +99,24 @@ test("PDF: Markdown is typeset without reading local files, a LaTeX project with
 		["maths", `A $\\input{${join(root, "outside.txt")}}$ B`],
 		["relative, generated LaTeX", "A \\input{secret.txt} B\n\n```diff\n-a\n+b\n```\n"],
 	]) await assert.rejects(renderPreviewPdfToFile(markdown, out(name), project), undefined, `${name}: the file is not read`);
-	delete process.env.TEXINPUTS;
+	// LaTeX that isn't a project file (an agent's, say) is confined too.
+	// (A readable file: with the project's folder, this would typeset.)
+	await assert.rejects(renderPreviewPdfToFile("\\documentclass{article}\n\\begin{document}\n\\input{sub/inner.txt}\n\\end{document}\n", out("inline LaTeX"), project, true), undefined, "inline LaTeX: the file is not read");
+	restore();
 
 	// A LaTeX project: its \input and figures resolve, and none of its files are written.
 	const paper = join(root, "paper");
 	await mkdir(paper);
 	await writeFile(join(paper, "chapter.tex"), "Chapter text.\n");
+	await mkdir(join(paper, "chapters"));
+	await writeFile(join(paper, "chapters", "methods.tex"), "\\section{Methods}\\label{sec:methods}\nMethod text.\n");
 	await writeFile(join(paper, "plot.png"), png);
 	for (const name of ["input.log", "input.aux", "input.pdf", "main.log", "main.aux"]) await writeFile(join(paper, name), "PROJECT FILE\n");
 	const before = await readdir(paper);
-	const latex = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\input{chapter}\n\\includegraphics[width=1cm]{plot.png}\n\\end{document}\n";
-	assert.ok(await isPdf(await renderPreviewPdfToFile(latex, out("paper"), paper, true)));
+	const latex = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\input{chapter}\nSee section~\\ref{sec:methods}.\n\\includegraphics[width=1cm]{plot.png}\n\\include{chapters/methods}\n\\end{document}\n";
+	assert.ok(await isPdf(await renderPreviewPdfToFile(latex, out("paper"), paper, true, undefined, undefined, { latexProject: true })));
 	assert.deepEqual(await readdir(paper), before, "No file is added to the project.");
+	assert.deepEqual(await readdir(join(paper, "chapters")), ["methods.tex"], "Nor to its folders.");
 	for (const name of ["input.log", "input.aux", "input.pdf", "main.log", "main.aux"]) assert.equal(await readFile(join(paper, name), "utf8"), "PROJECT FILE\n", name);
 
 	// TeX's working folders are removed.

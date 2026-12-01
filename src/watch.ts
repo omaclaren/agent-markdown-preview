@@ -336,7 +336,8 @@ interface ViewOptions {
 /** The watch page's Export PDF: a revision's source, typeset with pandoc and LaTeX when asked. */
 const pdfRenderer = (resourcePath: string) => async (source: { text: string; isLatex?: boolean }, signal: AbortSignal) => {
 	const warnings: string[] = [];
-	const path = await renderPreviewPdfToFile(source.text, undefined, resourcePath, source.isLatex === true, message => warnings.push(message), signal);
+	// LaTeX here is only ever a watched file, compiled with its folder.
+	const path = await renderPreviewPdfToFile(source.text, undefined, resourcePath, source.isLatex === true, message => warnings.push(message), signal, { latexProject: true });
 	return { path, warnings };
 };
 
