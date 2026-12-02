@@ -6,6 +6,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { inflateSync } from "node:zlib";
 
 const has = command => spawnSync("sh", ["-c", 'command -v "$1"', "sh", command]).status === 0;
 const pandoc = process.env.PANDOC_PATH?.trim() || "pandoc";
@@ -62,5 +63,25 @@ test("Lean code blocks are typeset in PDF on both routes", { skip: (!has(pandoc)
 	for (const [name, markdown] of [["Pandoc's route", lean], ["generated LaTeX (a diff block)", `${lean}\n\`\`\`diff\n-a\n+b\n\`\`\`\n`]]) {
 		const pdf = await renderPreviewPdfToFile(markdown, join(root, `${name.length}.pdf`), root);
 		assert.equal((await readFile(pdf)).subarray(0, 5).toString("latin1"), "%PDF-", name);
+	}
+	// Code gets a monospace font that has Lean's symbols, where one is installed (Menlo on every Mac).
+	const installed = process.platform === "darwin" || /JuliaMono|DejaVu Sans Mono/.test(spawnSync("fc-list", [], { encoding: "utf8" }).stdout ?? "");
+	if (!installed || !/xelatex/.test(process.env.PANDOC_PDF_ENGINE?.trim() || "xelatex")) return t.diagnostic("Not xelatex with a wide-coverage monospace font: the font check is skipped");
+	const symbolCode = "```lean\nexample (a : ℝ) : a ≤ a ∧ ⟨a, a⟩ = ⟨a, a⟩ := sorry\n```\n";
+	// Font names sit in compressed object streams: read those too.
+	const fonts = async path => {
+		const bytes = await readFile(path), text = [bytes.toString("latin1")];
+		for (let at = bytes.indexOf("stream"); at >= 0; at = bytes.indexOf("stream", at + 6)) {
+			const start = at + (bytes[at + 6] === 13 ? 8 : 7), end = bytes.indexOf("endstream", start);
+			if (end < 0) break;
+			try { text.push(inflateSync(bytes.subarray(start, end)).toString("latin1")); } catch {}
+		}
+		return text.join("\n");
+	};
+	assert.match(await fonts(await renderPreviewPdfToFile(symbolCode, join(root, "symbols.pdf"), root)), /JuliaMono|DejaVuSansMono|Menlo/, "the code's font is one with Lean's symbols");
+	// A document that chooses its own code font keeps it.
+	if (process.platform === "darwin") {
+		const own = await fonts(await renderPreviewPdfToFile(`---\nmonofont: Courier New\n---\n\n${symbolCode}`, join(root, "own-font.pdf"), root));
+		assert.match(own, /CourierNew/); assert.doesNotMatch(own, /Menlo/);
 	}
 });
